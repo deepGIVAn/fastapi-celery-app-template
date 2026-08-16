@@ -1,0 +1,139 @@
+name: popbud-server
+
+x-app: &app
+  build: .
+  env_file: .env
+  depends_on:
+    redis:
+      condition: service_healthy
+    mariadb:
+      condition: service_healthy
+  volumes:
+    - ./app:/code/app
+
+services:
+  redis:
+    image: redis:7-alpine
+    command: redis-server --appendonly yes --maxmemory 512mb --maxmemory-policy noeviction
+    ports: ["6379:6379"]
+    volumes: [redis_data:/data]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  mariadb:
+    image: mariadb:11
+    environment:
+      MARIADB_ROOT_PASSWORD: ${MARIADB_ROOT_PASSWORD}
+      MARIADB_DATABASE: ${MARIADB_DATABASE}
+      MARIADB_USER: ${MARIADB_USER}
+      MARIADB_PASSWORD: ${MARIADB_PASSWORD}
+    command: >
+      --max-connections=200
+      --character-set-server=utf8mb4
+      --collation-server=utf8mb4_unicode_ci
+    ports: ["3306:3306"]
+    volumes: [mariadb_data:/var/lib/mysql]
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 15s
+
+  migrate:
+    <<: *app
+    command: alembic upgrade head
+    restart: "no"
+    depends_on:
+      mariadb:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  api:
+    <<: *app
+    command: >
+      gunicorn app.main:app
+      -k uvicorn.workers.UvicornWorker
+      -w ${API_WORKERS}
+      -b 0.0.0.0:8000
+      --timeout 120
+      --graceful-timeout 30
+      --keep-alive 65
+      --max-requests 2000
+      --max-requests-jitter 200
+      --access-logfile -
+    ports: ["8000:8000"]
+    depends_on:
+      redis:
+        condition: service_healthy
+      mariadb:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+
+  worker-heavy:
+    <<: *app
+    command: >
+      celery -A app.celery_app worker
+      --queues=heavy,default
+      --concurrency=${CELERY_CONCURRENCY}
+      --prefetch-multiplier=1
+      --max-tasks-per-child=50
+      --loglevel=INFO
+      -n heavy@%h
+    stop_grace_period: 16m
+    depends_on:
+      redis:
+        condition: service_healthy
+      mariadb:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD-SHELL", "celery -A app.celery_app inspect ping -d heavy@$$HOSTNAME || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  worker-light:
+    <<: *app
+    command: >
+      celery -A app.celery_app worker
+      --queues=light
+      --concurrency=8
+      --prefetch-multiplier=4
+      --loglevel=INFO
+      -n light@%h
+    depends_on:
+      redis:
+        condition: service_healthy
+      mariadb:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+
+  beat:
+    <<: *app
+    command: celery -A app.celery_app beat --loglevel=INFO
+    profiles: ["scheduled"]
+
+  flower:
+    <<: *app
+    command: celery -A app.celery_app flower --port=5555 --persistent=True --db=/tmp/flower.db
+    ports: ["5555:5555"]
+    depends_on:
+      redis:
+        condition: service_healthy
+
+volumes:
+  redis_data:
+  mariadb_data:

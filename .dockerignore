@@ -1,0 +1,12 @@
+.venv
+.git
+.gitignore
+__pycache__
+*.pyc
+*.pyo
+.env
+.python-version
+.cursor
+*.egg-info
+fastapi-celery-architecture-guide.md
+loadtest
